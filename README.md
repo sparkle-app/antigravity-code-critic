@@ -20,6 +20,51 @@
 * **Не запускается на каждую мелочь:** правило намеренно пропускает правки текстов, документации, чистый CSS (для него есть [UI Visual Critic](https://github.com/sparkle-app/antigravity-ui-visual-critic)) и 1–5 строчные правки, а на крупных задачах срабатывает **один раз перед финалом / коммитом**, а не после каждого файла.
 * **Жёсткий лимит 3 итерации:** если за 3 прохода `PASS` не достигнут, цикл останавливается и показывает финальный отчёт человеку.
 
+## Пример работы
+
+<details>
+<summary>Показать реальный пример: <code>IMPACT_REPORT</code> → <code>VERDICT</code> субагента</summary>
+
+**1. Детерминированная карта влияния (`impact_map_cli.mjs`):**
+
+```text
+IMPACT_REPORT (детерминированная карта влияния диффа):
+- Значимых изменённых файлов: 6 (отфильтровано шума: 1 version-bump, 0 бинарников/сэмплов/lock)
+- Изменённые файлы с логикой:
+  * frontend/css/main.css (+33 / -48)
+  * frontend/index.html (+29 / -35)
+  * frontend/js/charts.js (+128 / -17)
+  * frontend/js/svg_charts.js (+206 / -17)
+
+### 1. Blast Radius (внешние потребители изменённых функций/ключей/событий)
+- fn `renderUnitsChange` (изменён в frontend/js/charts.js) → используется в: frontend/js/dashboard_view.js:4000
+- fn `renderElasticityGridSvg` (изменён в frontend/js/svg_charts.js) → используется в: frontend/js/charts.js:704
+
+### 2. Целостность DOM / Контрактов
+- [FAIL] Удалённый из разметки ID остался в коде: #chart-marg-change still referenced in: frontend/css/main.css
+
+### 4. Радар рисков в добавленных строках (Risk Radar)
+- Number formatting (check year/NaN/null): frontend/js/charts.js:31, frontend/js/charts.js:40 ... (+4 more)
+```
+
+**2. Вердикт изолированного критика (`code-critic-subagent`):**
+
+```text
+VERDICT: NEEDS_FIXES
+DEFECTS: CRITICAL=0 | MAJOR=2 | MINOR=2
+
+- [MAJOR-1] Независимое обрезание X и Y у линии OLS искажает наклон графика
+  - Где: frontend/js/svg_charts.js:1544-1549 (связано с frontend/js/charts.js:666)
+  - Сценарий поломки: Q(minP) > xMax → clampX и clampY зажимают концы отрезка независимо → линия тренда поворачивается и расходится с коэффициентом E.
+  - Как исправить: клипать отрезок по прямоугольнику графика с сохранением наклона (или через <clipPath>).
+
+- [MINOR-1] Осиротевший CSS-селектор #chart-marg-change после удаления элемента из DOM
+  - Где: frontend/css/main.css:9147 (подтверждено IMPACT_REPORT §2)
+  - Как исправить: удалить #chart-marg-change из селектора.
+```
+
+</details>
+
 ## Состав пакета
 
 | Файл | Назначение |
