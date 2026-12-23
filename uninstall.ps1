@@ -1,6 +1,4 @@
-﻿param(
-    [switch]$Local
-)
+﻿$Local = ($args -contains '-Local') -or ($args -contains '--local') -or ($env:AC_LOCAL -eq '1')
 
 $ErrorActionPreference = 'Stop'
 
