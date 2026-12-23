@@ -1,4 +1,4 @@
-﻿$Local = ($args -contains '-Local') -or ($args -contains '--local') -or ($env:AC_LOCAL -eq '1')
+$Local = ($args -contains '-Local') -or ($args -contains '--local') -or ($env:AC_LOCAL -eq '1')
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
