@@ -32,7 +32,7 @@ try {
     $wc.DownloadFile("$RepoBase/agents/code-critic-subagent.md", $AgentPath)
     $wc.DownloadFile("$RepoBase/tools/impact_map_cli.mjs", $ImpactCliPath)
 
-    $cliNormalized = $ImpactCliPath -replace '\\', '/'
+    $cliNormalized = if ($Local) { '.agent/tools/impact_map_cli.mjs' } else { $ImpactCliPath -replace '\\', '/' }
     $ruleContent = $wc.DownloadString("$RepoBase/rules/code-critic-subagent-rule.md")
     $ruleContent = $ruleContent.Replace('{{IMPACT_CLI_PATH}}', $cliNormalized)
 

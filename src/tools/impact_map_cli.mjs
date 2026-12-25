@@ -282,6 +282,10 @@ const STOP_WORDS = new Set([
   'else', 'try', 'finally', 'throw', 'with', 'constructor', 'super', 'match', 'impl', 'pub', 'mut', 'self'
 ]);
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'of', 'yield', 'await', 'else', 'do'
+]);
+
 const JS_TS_DECL_RES = [
   /\b(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_]\w{2,})\s*[<(]/g,
   /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w{2,})\s*(?::\s*[^=]+)?=\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)(?:\s*:\s*[^=]+)?|[A-Za-z_]\w*)\s*=>/g,
@@ -356,15 +360,33 @@ function findEnclosingSymbol(repoLines, oneBasedLine, filePath) {
   if (targetIndent === 0) return null;
 
   const minIdx = Math.max(0, startIdx - 120);
+  let effectiveTargetIndent = targetIndent;
   for (let i = startIdx - 1; i >= minIdx; i--) {
     const line = repoLines[i];
     if (!line || !line.trim()) continue;
     const indent = line.match(/^\s*/)[0].length;
-    // Enclosing declaration must be strictly less indented than the edited line (skips sibling helpers)
-    if (indent >= targetIndent) continue;
+    // Track closing braces on intermediate indentation levels: any declaration at >= indent above it is already closed
+    if (/^\s*\}/.test(line) && indent < effectiveTargetIndent) {
+      effectiveTargetIndent = indent;
+      if (effectiveTargetIndent === 0) break;
+      continue;
+    }
+    // Enclosing declaration must be strictly less indented than the current open block
+    if (indent >= effectiveTargetIndent) continue;
     const names = extractDeclNames(line, filePath);
-    if (names.length > 0) return names[0];
-    if (indent === 0 && /^\s*\}\s*;?\s*$/.test(line)) break;
+    if (names.length > 0) {
+      // Skip single-line already-closed block declarations (e.g. `const helper = () => { return 1; };`)
+      const cleanedDecl = stripStringsAndLineComments(line, getLangGroup(filePath)).trim();
+      if (cleanedDecl.includes('{') && /\}\s*;?\s*$/.test(cleanedDecl)) {
+        let bal = 0;
+        for (const ch of cleanedDecl) {
+          if (ch === '{') bal++;
+          else if (ch === '}') bal--;
+        }
+        if (bal <= 0) continue;
+      }
+      return names[0];
+    }
   }
   return null;
 }
@@ -558,11 +580,11 @@ function extractSymbols(diffFiles, repoFileMap) {
       // Custom events / message types
       for (const re of [
         /new\s+CustomEvent\(\s*['"`]([^'"`]{2,})['"`]/g,
-        /addEventListener\(\s*['"`]([a-z][a-z0-9:_-]{3,})['"`]/g
+        /addEventListener\(\s*['"`]([A-Za-z][A-Za-z0-9:_-]{3,})['"`]/g
       ]) {
         for (const m of text.matchAll(re)) {
           const ev = m[1];
-          if (!/^(click|input|change|submit|keydown|keyup|focus|blur|scroll|resize|load|close|toggle|pointerdown|pointerup|pointerenter|pointerleave|mouseenter|mouseleave|mousedown|mouseup|beforematch)$/.test(ev)) {
+          if (!/^(click|input|change|submit|keydown|keyup|focus|blur|scroll|resize|load|close|toggle|pointerdown|pointerup|pointerenter|pointerleave|mouseenter|mouseleave|mousedown|mouseup|beforematch)$/.test(ev.toLowerCase())) {
             addTo(eventNames, ev, f.filePath);
           }
         }
@@ -770,48 +792,212 @@ const RESET_FN_PATTERNS = [
 ];
 
 function stripStringsAndLineComments(line, lang = 'js', state = null) {
+  const st = state || {
+    inBlockComment: false,
+    inTemplate: false,
+    templateStack: [],
+    inGoRaw: false,
+    inRustRaw: false,
+    rustRawHashes: 0,
+    inPyTriple: null
+  };
+  if (!st.templateStack) st.templateStack = [];
   let out = '';
   let i = 0;
   let lastNonWs = '';
+  let lastWord = '';
   const len = line.length;
-  if (state && state.inBlockComment) {
+
+  const scanTemplateText = () => {
+    while (i < len) {
+      if (line[i] === '\\') { i += 2; continue; }
+      if (line[i] === '`') {
+        st.inTemplate = false;
+        out += '""';
+        lastNonWs = '"';
+        lastWord = '';
+        i++;
+        return true;
+      }
+      if (line[i] === '$' && line[i + 1] === '{') {
+        st.inTemplate = false;
+        st.templateStack.push(0);
+        out += '""';
+        lastNonWs = '{';
+        lastWord = '';
+        i += 2;
+        return true;
+      }
+      i++;
+    }
+    return false;
+  };
+
+  // Continue multiline block comment from previous line
+  if (st.inBlockComment) {
     const endIdx = line.indexOf('*/');
     if (endIdx === -1) return '';
-    state.inBlockComment = false;
+    st.inBlockComment = false;
     i = endIdx + 2;
   }
+
+  // Continue multiline JS/TS template literal (`...`) from previous line
+  if (st.inTemplate) {
+    if (!scanTemplateText()) return '';
+  }
+
+  // Continue multiline Go raw string (`...`, no escapes or interpolation) from previous line
+  if (st.inGoRaw) {
+    const endIdx = line.indexOf('`', i);
+    if (endIdx === -1) return '';
+    st.inGoRaw = false;
+    i = endIdx + 1;
+    out += '""';
+    lastNonWs = '"';
+    lastWord = '';
+  }
+
+  // Continue multiline Rust raw string (r#"..."#) from previous line
+  if (st.inRustRaw) {
+    const closeSeq = '"' + '#'.repeat(st.rustRawHashes || 0);
+    const endIdx = line.indexOf(closeSeq, i);
+    if (endIdx === -1) return '';
+    st.inRustRaw = false;
+    st.rustRawHashes = 0;
+    i = endIdx + closeSeq.length;
+    out += '""';
+    lastNonWs = '"';
+    lastWord = '';
+  }
+
+  // Continue multiline Python triple-quoted string from previous line
+  if (st.inPyTriple) {
+    const endIdx = line.indexOf(st.inPyTriple, i);
+    if (endIdx === -1) return '';
+    i = endIdx + 3;
+    st.inPyTriple = null;
+    out += '""';
+    lastNonWs = '"';
+    lastWord = '';
+  }
+
   while (i < len) {
     const ch = line[i];
-    // Python line comment `#`
-    if (lang === 'py' && ch === '#') {
-      break;
+    // Python line comment `#` and triple-quoted strings
+    if (lang === 'py') {
+      if (ch === '#') break;
+      const tri = line.slice(i, i + 3);
+      if (tri === '"""' || tri === "'''") {
+        out += '""';
+        const endIdx = line.indexOf(tri, i + 3);
+        if (endIdx === -1) {
+          st.inPyTriple = tri;
+          break;
+        }
+        i = endIdx + 3;
+        lastNonWs = '"';
+        lastWord = '';
+        continue;
+      }
     }
     // Block comment `/* ... */`
     if (lang !== 'py' && ch === '/' && line[i + 1] === '*') {
       const endIdx = line.indexOf('*/', i + 2);
       if (endIdx === -1) {
-        if (state) state.inBlockComment = true;
+        st.inBlockComment = true;
         break;
       }
       i = endIdx + 2;
       continue;
     }
-    // Rust char literals vs lifetimes ('a, 'static)
-    if (ch === "'" && lang === 'rs') {
-      const charLit = line.slice(i).match(/^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/);
-      if (charLit) {
-        out += "''";
-        i += charLit[0].length;
-        lastNonWs = "'";
-      } else {
-        out += ch;
-        lastNonWs = ch;
-        i++;
+    // Rust raw strings r#"..."# and char literals vs lifetimes ('a, 'static)
+    if (lang === 'rs') {
+      const prevCh = i > 0 ? line[i - 1] : '';
+      if (ch === 'r' && (line[i + 1] === '"' || line[i + 1] === '#') && !/[A-Za-z0-9_]/.test(prevCh)) {
+        let hashes = 0;
+        let k = i + 1;
+        while (k < len && line[k] === '#') { hashes++; k++; }
+        if (line[k] === '"') {
+          const closeSeq = '"' + '#'.repeat(hashes);
+          out += '""';
+          const endIdx = line.indexOf(closeSeq, k + 1);
+          if (endIdx === -1) {
+            st.inRustRaw = true;
+            st.rustRawHashes = hashes;
+            break;
+          }
+          i = endIdx + closeSeq.length;
+          lastNonWs = '"';
+          lastWord = '';
+          continue;
+        }
       }
+      if (ch === "'") {
+        const charLit = line.slice(i).match(/^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/);
+        if (charLit) {
+          out += "''";
+          i += charLit[0].length;
+          lastNonWs = "'";
+          lastWord = '';
+        } else {
+          out += ch;
+          lastNonWs = ch;
+          lastWord = '';
+          i++;
+        }
+        continue;
+      }
+    }
+    // Go raw string literal (`...` without escapes or interpolation)
+    if (ch === '`' && lang === 'go') {
+      out += '""';
+      const endIdx = line.indexOf('`', i + 1);
+      if (endIdx === -1) {
+        st.inGoRaw = true;
+        break;
+      }
+      i = endIdx + 1;
+      lastNonWs = '"';
+      lastWord = '';
       continue;
     }
-    // String literals
-    if (ch === "'" || ch === '"' || (ch === '`' && lang !== 'rs')) {
+    // JS/TS template literal (`...`) with nested `${...}` expression support
+    if (ch === '`' && lang === 'js') {
+      i++;
+      st.inTemplate = true;
+      if (!scanTemplateText()) break;
+      continue;
+    }
+    // Track `{` / `}` inside active `${...}` template interpolation
+    if (st.templateStack.length > 0) {
+      if (ch === '{') {
+        st.templateStack[st.templateStack.length - 1]++;
+        out += ch;
+        lastNonWs = ch;
+        lastWord = '';
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        const top = st.templateStack[st.templateStack.length - 1];
+        if (top > 0) {
+          st.templateStack[st.templateStack.length - 1] = top - 1;
+          out += ch;
+          lastNonWs = ch;
+          lastWord = '';
+          i++;
+          continue;
+        }
+        // Closes `${...}` and resumes template text
+        st.templateStack.pop();
+        st.inTemplate = true;
+        i++;
+        if (!scanTemplateText()) break;
+        continue;
+      }
+    }
+    // Single / double quoted string literals
+    if (ch === "'" || ch === '"') {
       const q = ch;
       out += '""';
       i++;
@@ -821,14 +1007,19 @@ function stripStringsAndLineComments(line, lang = 'js', state = null) {
         i++;
       }
       lastNonWs = '"';
+      lastWord = '';
       continue;
     }
     // Line comment `//`
     if (ch === '/' && line[i + 1] === '/') {
       break;
     }
-    // JS regex literal `/.../` when `/` follows an operator, delimiter, or start of line
-    if (lang === 'js' && ch === '/' && line[i + 1] !== '*' && (lastNonWs === '' || '(=,:[!&|?{};~+-*%^<>'.includes(lastNonWs))) {
+    // JS regex literal `/.../` after operator, delimiter, start of line, or regex-prefix keyword (e.g. `return /}/;`)
+    const canStartRegex =
+      lastNonWs === '' ||
+      '(=,:[!&|?{};~+-*%^<>'.includes(lastNonWs) ||
+      REGEX_PREFIX_KEYWORDS.has(lastWord);
+    if (lang === 'js' && ch === '/' && line[i + 1] !== '*' && canStartRegex) {
       let j = i + 1;
       let inClass = false;
       let closed = false;
@@ -845,11 +1036,26 @@ function stripStringsAndLineComments(line, lang = 'js', state = null) {
         out += '/_/';
         i = j;
         lastNonWs = '/';
+        lastWord = '';
         continue;
       }
     }
+    // Track identifiers for keyword-preceded regexes (ignoring property access like `stats.in / total`)
+    if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < len && /[A-Za-z0-9_$]/.test(line[wEnd])) wEnd++;
+      const word = line.slice(i, wEnd);
+      out += word;
+      lastWord = lastNonWs === '.' ? '' : word;
+      lastNonWs = word[word.length - 1];
+      i = wEnd;
+      continue;
+    }
     out += ch;
-    if (!/\s/.test(ch)) lastNonWs = ch;
+    if (!/\s/.test(ch)) {
+      lastNonWs = ch;
+      lastWord = '';
+    }
     i++;
   }
   return out;
@@ -870,15 +1076,17 @@ function extractFunctionBody(lines, startIdx, isPython, lang = 'js') {
     const body = [];
     let parenDepth = 0;
     let headerClosed = false;
+    const pyState = { inPyTriple: null };
     for (let i = startIdx; i < maxEnd; i++) {
       const l = lines[i];
-      if (i > startIdx && headerClosed && l.trim()) {
+      const wasInTriple = Boolean(pyState.inPyTriple);
+      if (i > startIdx && headerClosed && !wasInTriple && l.trim()) {
         const indent = l.match(/^\s*/)[0].length;
         if (indent <= baseIndent) break;
       }
       body.push(l);
+      const cleaned = stripStringsAndLineComments(l, 'py', pyState);
       if (!headerClosed) {
-        const cleaned = l.replace(/(['"])(?:\\.|(?!\1).)*\1/g, '""').replace(/#.*$/, '');
         for (const ch of cleaned) {
           if (ch === '(') parenDepth++;
           else if (ch === ')' && parenDepth > 0) parenDepth--;
@@ -892,7 +1100,7 @@ function extractFunctionBody(lines, startIdx, isPython, lang = 'js') {
   let parenDepth = 0;
   let seenOpen = false;
   let seenArrow = false;
-  const commentState = { inBlockComment: false };
+  const commentState = { inBlockComment: false, inTemplate: false, templateStack: [], inGoRaw: false, inRustRaw: false, rustRawHashes: 0 };
   const body = [];
   for (let i = startIdx; i < maxEnd; i++) {
     const l = lines[i];
@@ -961,6 +1169,7 @@ for (const rf of repoFiles) {
           line: i + 1,
           name: m[1],
           lang,
+          isStateHelper,
           inAffectedFile: isAffected,
           body: extractFunctionBody(rf.lines, i, isPy, lang)
         });
@@ -975,17 +1184,33 @@ for (const [key, origins] of symbols.addedStateKeys.entries()) {
   const keyRe = new RegExp(`(?:\\.${escapeRegExp(key)}\\b|\\b${escapeRegExp(key)}\\s*[:=])`);
   for (const origin of origins) {
     const originLang = getLangGroup(origin);
-    const sameFileResets = resetFunctions.filter((r) => r.file === origin);
-    const sameLangResets = resetFunctions.filter((r) => r.lang === originLang);
-    const candidateResets = sameFileResets.length > 0 ? sameFileResets : sameLangResets;
+    const scopedResets = resetFunctions.filter((r) => r.lang === originLang && (r.file === origin || r.isStateHelper));
+    const candidateResets = scopedResets.length > 0 ? scopedResets : resetFunctions.filter((r) => r.lang === originLang);
     if (candidateResets.length === 0) continue;
+    // Check coverage across local resets in the file and same-language state/store helpers
     const covered = candidateResets.some((r) => keyRe.test(r.body));
     if (!covered) {
-      const shown = candidateResets.slice(0, 3).map((r) => `${r.file === origin ? '' : r.file + ':'}${r.name}:${r.line}`).join(', ');
-      const extra = candidateResets.length > 3 ? ` (+${candidateResets.length - 3} more)` : '';
+      const sortedResets = [
+        ...candidateResets.filter((r) => r.file === origin),
+        ...candidateResets.filter((r) => r.file !== origin)
+      ];
+      const shown = sortedResets.slice(0, 3).map((r) => `${r.file === origin ? '' : r.file + ':'}${r.name}:${r.line}`).join(', ');
+      const extra = sortedResets.length > 3 ? ` (+${sortedResets.length - 3} more)` : '';
       stateResetWarnings.push(`.${key} in ${origin} (не найден в теле reset/clear: ${shown}${extra})`);
     }
   }
+}
+
+function getHtmlScriptLineSet(lines) {
+  const inScript = new Set();
+  let inside = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/<script\b/i.test(l)) inside = true;
+    if (inside) inScript.add(i + 1);
+    if (/<\/script>/i.test(l)) inside = false;
+  }
+  return inScript;
 }
 
 // Risk Radar in added lines (skips comment-only lines, fixes eval() & division checks, tracks totals)
@@ -995,7 +1220,7 @@ const RISK_PATTERNS = [
   { id: 'ASYNC_RACE', label: 'Async / Fetch / Worker (check race, abort, cleanup)', re: /\bnew\s+Worker\(|fetch\s*\(|Promise\.all|AbortController/ },
   { id: 'STORAGE_PRIVACY', label: 'Storage / Persistence (check privacy, quota & cleanup)', re: /localStorage|sessionStorage|indexedDB|openDB|IDB/i },
   { id: 'DOM_SECURITY', label: 'DOM / HTML / Eval / Dynamic code security', re: /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|dangerouslySetInnerHTML|v-html|new\s+Function)\b|\beval\s*\(/ },
-  { id: 'DIV_ZERO', label: 'Division by dynamic denominator / JSON.parse', stripStrings: true, re: /JSON\.parse\s*\(|(?:\w+|\))\s+\/\s+\(?[A-Za-z_]\w*(?:\.(?:length|size|count|total|sum|len|denom|divisor|denominator))?/ },
+  { id: 'DIV_ZERO', label: 'Division by dynamic denominator / JSON.parse', stripStrings: true, codeOnly: true, re: /JSON\.parse\s*\(|(?:\w+|\)|\])\s*\/\s*\(?[A-Za-z_]\w*(?:\.(?:length|size|count|total|sum|len|denom|divisor|denominator))?/ },
   ...(Array.isArray(repoCfg.extraRiskPatterns)
     ? repoCfg.extraRiskPatterns.map((rp) => {
         try {
@@ -1013,11 +1238,25 @@ const riskHits = new Map();
 for (const f of activeDiffFiles) {
   if (/\.css$/i.test(f.filePath)) continue;
   const fileLang = getLangGroup(f.filePath);
+  const isDocFile = /\.(?:md|txt)$/i.test(f.filePath);
+  const isHtmlFile = /\.html?$/i.test(f.filePath);
+  const htmlScriptLines = isHtmlFile && repoFileMap.has(f.filePath)
+    ? getHtmlScriptLineSet(repoFileMap.get(f.filePath).lines)
+    : null;
   for (const a of f.added) {
     if (/^\s*(?:\/\/|#|\/\*|\*|<!--)/.test(a.text)) continue;
-    const noStrings = stripStringsAndLineComments(a.text, fileLang);
+    const isHtmlScriptLine = Boolean(isHtmlFile && htmlScriptLines && htmlScriptLines.has(a.line));
+    const lineLang = isHtmlScriptLine ? 'js' : fileLang;
+    const noStrings = stripStringsAndLineComments(a.text, lineLang);
     for (const rp of RISK_PATTERNS) {
-      const targetText = rp.stripStrings ? noStrings : a.text;
+      if (rp.codeOnly) {
+        if (isDocFile) continue;
+        if (isHtmlFile && htmlScriptLines && !isHtmlScriptLine && !/JSON\.parse\s*\(/.test(a.text)) continue;
+      }
+      let targetText = rp.stripStrings ? noStrings : a.text;
+      if (rp.codeOnly && MARKUP_EXT_RE.test(f.filePath) && !isHtmlScriptLine) {
+        targetText = targetText.replace(/>[^<{}]+</g, '><');
+      }
       if (rp.re.test(targetText)) {
         if (!riskHits.has(rp.id)) riskHits.set(rp.id, { label: rp.label, locs: [], total: 0 });
         const entry = riskHits.get(rp.id);

@@ -149,8 +149,28 @@ curl -fsSL https://raw.githubusercontent.com/sparkle-app/antigravity-code-critic
 ## Ручной запуск `impact_map_cli.mjs`
 
 ```bash
-git diff > /tmp/changes.patch
+git diff HEAD --output=/tmp/changes.patch
 node ~/.gemini/antigravity/tools/impact_map_cli.mjs . /tmp/changes.patch
+```
+
+### Опциональная настройка под проект (`.impactmaprc.json`)
+
+В корне целевого репозитория можно положить необязательный файл `.impactmaprc.json`, чтобы расширить правила `impact_map_cli.mjs` без правки глобального скрипта:
+
+```json
+{
+  "ignoreDirs": ["generated", "storybook-static"],
+  "extraNoisePaths": ["^assets/samples/.*\\.(csv|xlsx|json)$"],
+  "extraStateRoots": ["appState", "biState"],
+  "extraRiskPatterns": [
+    {
+      "id": "CUSTOM_API",
+      "label": "External API call (check timeout & retry)",
+      "pattern": "\\bapiClient\\.(get|post)\\(",
+      "flags": "i"
+    }
+  ]
+}
 ```
 
 ## Проверка после установки

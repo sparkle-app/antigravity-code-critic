@@ -32,7 +32,13 @@ IMPACT_CLI_PATH="$TOOLS_DIR/impact_map_cli.mjs"
 curl -fsSL "$REPO_BASE/agents/code-critic-subagent.md" -o "$AGENT_PATH"
 curl -fsSL "$REPO_BASE/tools/impact_map_cli.mjs" -o "$IMPACT_CLI_PATH"
 
-ESCAPED_CLI_PATH="$(printf '%s' "$IMPACT_CLI_PATH" | sed 's/[\\&|]/\\&/g')"
+if [ "$LOCAL_MODE" -eq 1 ]; then
+  RULE_CLI_PATH=".agent/tools/impact_map_cli.mjs"
+else
+  RULE_CLI_PATH="$IMPACT_CLI_PATH"
+fi
+
+ESCAPED_CLI_PATH="$(printf '%s' "$RULE_CLI_PATH" | sed 's/[\\&|]/\\&/g')"
 curl -fsSL "$REPO_BASE/rules/code-critic-subagent-rule.md" \
   | sed "s|{{IMPACT_CLI_PATH}}|${ESCAPED_CLI_PATH}|g" > "$RULE_PATH"
 
